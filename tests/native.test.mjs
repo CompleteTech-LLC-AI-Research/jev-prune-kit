@@ -33,16 +33,24 @@ test("worker transport rejects pre-cancelled requests",async()=>{
   const controller=new AbortController(); controller.abort();
   await assert.rejects(rpc(base,"inspect","s",[],[],controller.signal),/cancelled/);
 });
-test("Pi manual compact makes zero Jev calls and does not show chooser",async()=>{
-  let calls=0,choices=0; const h=piHost("Prune"); h.ctx.ui.select=async()=>{choices++;return "Prune";};
-  createPi(h.pi,{...base,autoChoice:true},async()=>{calls++;});
-  assert.equal(await h.events.session_before_compact({reason:"manual"},h.ctx),undefined);
-  assert.equal(calls,0); assert.equal(choices,0); assert.equal(h.commands.compact,undefined);
-});
-test("Pi automatic Compact passes to native with zero assessment",async()=>{
-  let calls=0; const h=piHost("Compact — native"); createPi(h.pi,{...base,autoChoice:true},async()=>{calls++;});
-  assert.equal(await h.events.session_before_compact({reason:"threshold"},h.ctx),undefined);
-  assert.equal(calls,0); assert.equal(h.aborts,0);
+test("Pi manual and chosen compaction both pass through to the host", async () => {
+  let prompts = 0;
+  const h = piHost();
+  h.ctx.ui.select = async () => {
+    prompts++;
+    return "Compact — native";
+  };
+  const operations = [];
+  createPi(h.pi, { ...base, autoChoice: true }, async (_config, op) => operations.push(op));
+
+  assert.equal(await h.events.session_before_compact({ reason: "manual" }, h.ctx), undefined);
+  assert.equal(prompts, 0);
+  assert.equal(h.commands.compact, undefined);
+
+  assert.equal(await h.events.session_before_compact({ reason: "threshold" }, h.ctx), undefined);
+  assert.equal(prompts, 1);
+  assert.deepEqual(operations, []);
+  assert.equal(h.aborts, 0);
 });
 test("Pi Pause cancels and stops rather than falsely resuming",async()=>{
   const h=piHost(undefined); createPi(h.pi,{...base,autoChoice:true},async()=>{throw Error("unexpected");});
@@ -97,14 +105,21 @@ test("OpenCode manual /prune stops with a visible command result, never compacts
   await plugin["command.execute.before"]({command:"compact",sessionID:"s"},{});
   assert.deepEqual(ops,["assess"]);
 });
-test("receipt store refuses stale compare-and-swap",(t)=>{
-  const state=fs.mkdtempSync(path.join(os.tmpdir(),"jev-node-"));t.after(()=>fs.rmSync(state,{recursive:true,force:true}));
-  const s=new ReceiptStore(state,"p");s.save("s",[],null);assert.throws(()=>s.save("s",[],null),/changed/);
-});
-test("receipt stores are isolated by profile",(t)=>{
-  const state=fs.mkdtempSync(path.join(os.tmpdir(),"jev-node-"));t.after(()=>fs.rmSync(state,{recursive:true,force:true}));
-  const a=new ReceiptStore(state,"a"),b=new ReceiptStore(state,"b");a.save("s",[],null);
-  assert.equal(b.load("s").version,null);
+test("receipt storage preserves the winner of a stale write and isolates profiles", (t) => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "jev-node-"));
+  t.after(() => fs.rmSync(state, { recursive: true, force: true }));
+  const writer = new ReceiptStore(state, "a");
+  const other = new ReceiptStore(state, "b");
+  const receipts = fixture.opencode.result.receipts;
+
+  writer.save("s", receipts, null);
+  const saved = writer.load("s");
+  assert.deepEqual(saved.receipts, receipts);
+  assert.ok(saved.version);
+  assert.deepEqual(other.load("s"), { receipts: [], version: null });
+
+  assert.throws(() => writer.save("s", [], null), /changed/);
+  assert.deepEqual(writer.load("s"), saved);
 });
 test("Pi different-session fork does not inherit receipt authority",async()=>{
   const h=piHost(); h.branch.push({type:"custom",customType:"jev-prune.receipts.v1",data:{session:"parent",receipts:fixture.pi.result.receipts}});
