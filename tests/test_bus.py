@@ -6,6 +6,7 @@ two-package contract cannot pass silently.
 """
 from __future__ import annotations
 
+import copy
 import os
 import re
 import sys
@@ -168,26 +169,30 @@ class ChainTests(BusHomeCase):
         bus.register(PACKAGE, [self.own_stage()], self.carriers_for(PACKAGE))
         self.messages = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
 
-    def test_dedup_is_ordered_before_the_view(self):
-        names = [s["name"] for s in bus.stages_for("opencode")]
-        self.assertEqual(names, ["jev-prune.dedup", "jev-context.view"])
-
     def test_order_is_by_priority_then_name_not_registration_order(self):
         bus.register("zzz-pkg", [stage("aaa.late", "zzz-pkg", 100, ["message-reorder"])], {})
         names = [s["name"] for s in bus.stages_for("opencode")]
         self.assertEqual(names, ["aaa.late", "jev-prune.dedup", "jev-context.view"])
 
-    def test_each_stage_receives_the_pristine_original(self):
+    def test_stage_handoff_preserves_the_original_and_passes_forward_edits(self):
+        original = copy.deepcopy(self.messages)
+        dedup = {"role": "assistant", "content": "dedup stage output"}
+        view = {"role": "assistant", "content": "view stage output"}
+        additions = {"jev-prune.dedup": dedup, "jev-context.view": view}
         seen = []
 
-        def invoke(stage_record, request, workspace, budget):
-            seen.append(request["original_messages"])
-            return {"ok": True, "messages": [{"role": "user", "content": "rewritten"}], "notes": []}
+        def invoke(stage_record, request, _workspace, _budget):
+            name = stage_record["name"]
+            seen.append((name, request["messages"], request["original_messages"]))
+            return {"ok": True, "messages": [*request["messages"], additions[name]]}
 
-        bus.run_chain("opencode", self.messages, session="s", invoke=invoke)
-        self.assertEqual(len(seen), 2)
-        for original in seen:
-            self.assertEqual(original, self.messages)  # never the upstream stage's output
+        out, _, _ = bus.run_chain("opencode", self.messages, session="s", invoke=invoke)
+        self.assertEqual(seen, [
+            ("jev-prune.dedup", original, original),
+            ("jev-context.view", [*original, dedup], original),
+        ])
+        self.assertEqual(out, [*original, dedup, view])
+        self.assertEqual(self.messages, original)
 
     def test_a_failing_stage_passes_its_input_through_untouched(self):
         def invoke(stage_record, request, workspace, budget):
@@ -200,17 +205,19 @@ class ChainTests(BusHomeCase):
         self.assertEqual(out[:2], self.messages)  # on the failed stage's own input
         self.assertTrue(any(n["action"] == "passthrough" for n in notes))
 
-    def test_a_declining_stage_changes_nothing(self):
-        out, notes, _ = bus.run_chain(
-            "opencode", self.messages, session="s",
-            invoke=lambda *a: {"ok": False, "error": "nope"})
-        self.assertEqual(out, self.messages)
-        self.assertEqual(len([n for n in notes if n["action"] == "passthrough"]), 2)
-
-    def test_a_malformed_stage_response_changes_nothing(self):
-        for bad in ({"ok": True}, {"ok": True, "messages": "not-a-list"}, "garbage", None):
-            out, _, _ = bus.run_chain("opencode", self.messages, session="s", invoke=lambda *a, b=bad: b)
-            self.assertEqual(out, self.messages)
+    def test_rejected_stage_responses_leave_the_input_untouched(self):
+        responses = (
+            {"ok": False, "error": "nope"}, {"ok": True},
+            {"ok": True, "messages": "not-a-list"}, "garbage", None,
+        )
+        for response in responses:
+            with self.subTest(response=response):
+                out, notes, _ = bus.run_chain(
+                    "opencode", self.messages, session="s", invoke=lambda *_: response)
+                self.assertEqual(out, self.messages)
+                self.assertEqual([(note["stage"], note["action"]) for note in notes], [
+                    ("jev-prune.dedup", "passthrough"), ("jev-context.view", "passthrough"),
+                ])
 
     def test_register_refuses_a_conflicting_stage_at_install_time(self):
         with self.assertRaises(bus.BusError):
