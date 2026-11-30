@@ -1,5 +1,7 @@
 import unittest
-from jev_prune.gate import *
+
+from jev_prune.core import PruneError
+from jev_prune.gate import Budget, Choice, Gate, Outcome
 
 class FakeHost:
     def __init__(self):
@@ -23,50 +25,54 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.h.eval,0); self.assertEqual(self.h.compactions,["manual"])
     def test_manual_prune_never_compacts(self):
         self.assertEqual(self.g.manual_prune(),Outcome.APPLIED); self.assertEqual(self.h.compactions,[])
-    def test_choose_compact_never_evaluates(self):
-        self.g.begin("a"); self.assertEqual(self.g.choose("a",Choice.COMPACT),Outcome.COMPACTED)
-        self.assertEqual(self.h.eval,0)
+    def test_automatic_compact_runs_once_without_evaluation(self):
+        self.g.begin("a", trigger="context-window")
+        self.assertEqual(self.g.choose("a", Choice.COMPACT), Outcome.COMPACTED)
+        self.assertEqual(self.g.choose("a", Choice.COMPACT), Outcome.STALE)
+        self.assertEqual(self.h.eval, 0)
+        self.assertEqual(self.h.compactions, ["context-window"])
+
     def test_prune_fits(self):
         self.g.begin("a"); self.assertEqual(self.g.choose("a",Choice.PRUNE),Outcome.READY)
         self.assertEqual(self.h.compactions,[])
-    def test_insufficient_no_fallback(self):
-        self.h.available=Budget(95,5,1,100,95,90,10); self.g.begin("a")
-        self.assertEqual(self.g.choose("a",Choice.PRUNE),Outcome.WAITING)
-        self.assertEqual(self.h.compactions,[])
-        self.assertEqual(self.g.choose("a",Choice.COMPACT),Outcome.COMPACTED)
-    def test_missing_budget_waits(self):
-        self.h.available=None; self.g.begin("a")
-        self.assertEqual(self.g.choose("a",Choice.PRUNE),Outcome.WAITING)
-    def test_failure_does_not_authorize_compaction(self):
-        self.h.fail=True; self.g.begin("a")
-        self.assertEqual(self.g.choose("a",Choice.PRUNE),Outcome.WAITING)
-        self.assertEqual(self.h.compactions,[])
+    def test_unresolved_prune_waits_for_an_explicit_choice(self):
+        cases = (
+            ("input over window", Budget(95, 5, 1, 100, 10, 90, 10), False),
+            ("missing budget", None, False),
+            ("evaluation failure", Budget(10, 5, 1, 100, 10, 90, 10), True),
+        )
+        for reason, budget, fails in cases:
+            with self.subTest(reason=reason):
+                host = FakeHost()
+                host.available = budget
+                host.fail = fails
+                gate = Gate(host)
+                gate.begin("a")
+                self.assertEqual(gate.choose("a", Choice.PRUNE), Outcome.WAITING)
+                self.assertEqual(host.compactions, [])
+                with self.assertRaises(PruneError):
+                    gate.choose("a", Choice.PRUNE)
+                self.assertEqual(gate.choose("a", Choice.COMPACT), Outcome.COMPACTED)
+                self.assertEqual(host.compactions, ["automatic"])
+
     def test_pause_no_calls(self):
         self.g.begin("a"); self.assertEqual(self.g.choose("a",Choice.PAUSE),Outcome.PAUSED)
         self.assertEqual(self.h.eval,0); self.assertEqual(self.h.compactions,[])
-    def test_duplicate_choice_rejected(self):
-        self.g.begin("a"); self.g.choose("a",Choice.COMPACT)
-        self.assertEqual(self.g.choose("a",Choice.COMPACT),Outcome.STALE)
-        self.assertEqual(len(self.h.compactions),1)
-    def test_stale_revision(self):
-        self.g.begin("a"); self.h.rev="new"
-        self.assertEqual(self.g.choose("a",Choice.PRUNE),Outcome.STALE)
-        self.assertEqual(self.h.eval,0)
+    def test_stale_revision_closes_the_episode_without_host_calls(self):
+        old = self.g.begin("a")
+        self.h.rev = "new"
+        self.assertEqual(self.g.choose("a", Choice.PRUNE), Outcome.STALE)
+        self.assertEqual(self.h.eval, 0)
+        self.assertEqual(self.h.compactions, [])
+        self.assertIsNot(old, self.g.begin("b"))
+
     def test_cas_failure(self):
         self.h.cas=False; self.g.begin("a")
         self.assertEqual(self.g.choose("a",Choice.PRUNE),Outcome.STALE)
         self.assertEqual(self.h.compactions,[])
     def test_one_episode_no_duplicate_popup(self):
         self.assertIs(self.g.begin("a"),self.g.begin("b"))
-    def test_no_progress_repeat_refused(self):
-        self.h.available=None; self.g.begin("a"); self.g.choose("a",Choice.PRUNE)
-        with self.assertRaises(PruneError): self.g.choose("a",Choice.PRUNE)
     def test_budget_strict(self):
         self.assertFalse(Budget(True,0,0,100,1,100,1).fits())
         self.assertFalse(Budget(1,0,0,100,99,100,1).fits())
         self.assertFalse(Budget(-1,0,0,100,1,100,1).fits())
-
-    def test_stale_episode_can_be_replaced(self):
-        old=self.g.begin("a"); self.h.rev="new"
-        self.assertEqual(self.g.choose("a",Choice.PRUNE),Outcome.STALE)
-        self.assertIsNot(old,self.g.begin("b"))

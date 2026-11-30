@@ -1,30 +1,42 @@
 import copy
 import unittest
 from unittest.mock import patch
-from jev_prune.core import *
+from jev_prune.core import (
+    MAX_TEXT, PruneError, assess, candidates, prepare, project, snapshot, strict_json,
+    validate_answers,
+)
 from jev_prune.client import evaluate
 from jev_prune.worker import handle
-from fixtures import pi_messages,openai_messages,opencode_messages,yes,TEXT
+from fixtures import openai_messages, opencode_messages, pi_messages, yes
 
 class CoreTests(unittest.TestCase):
     def snap(self, msgs=None): return snapshot("pi","s",msgs if msgs is not None else pi_messages())
     def receipt(self,snap=None):
         return assess(snap or self.snap(),[],yes)["receipts"]
 
-    def test_select_exact_duplicate(self):
-        s=self.snap(); result=assess(s,[],yes)
-        self.assertEqual(result["added"],1)
-        self.assertEqual(result["receipts"][0]["source"]["id"],"a")
-        self.assertEqual(result["receipts"][0]["witness"]["id"],"b")
+    def test_exact_duplicate_projection_preserves_the_native_transcript(self):
+        original = pi_messages()
+        for index in (2, 4):
+            original[index]["content"][0]["text"] += " café"
+        before = copy.deepcopy(original)
+        snap = self.snap(original)
 
-    def test_native_source_not_mutated(self):
-        original=pi_messages(); before=copy.deepcopy(original); s=self.snap(original)
-        out,report=project(s,self.receipt(s))
-        self.assertEqual(original,before)
-        self.assertEqual(s.messages,before)
-        self.assertNotEqual(out[2],before[2])
-        self.assertEqual(out[:2]+out[3:],before[:2]+before[3:])
-        self.assertGreater(report["body_bytes_removed"],0)
+        decision = assess(snap, [], yes)
+        self.assertEqual(decision["added"], 1)
+        receipt, = decision["receipts"]
+        self.assertEqual((receipt["source"]["id"], receipt["witness"]["id"]), ("a", "b"))
+        out, report = project(snap, [receipt])
+
+        retained = out[2]["content"][0]["text"]
+        removed = len(before[2]["content"][0]["text"].encode()) - len(retained.encode())
+        self.assertGreater(removed, 0)
+        self.assertEqual(report["body_bytes_removed"], removed)
+        self.assertEqual(report["applied"], 1)
+        projected = copy.deepcopy(before)
+        projected[2]["content"][0]["text"] = retained
+        self.assertEqual(out, projected)
+        self.assertEqual(original, before)
+        self.assertEqual(snap.messages, before)
 
     def test_current_turn_protected(self):
         m=pi_messages(); m[5]={"role":"assistant","content":[{"type":"text","text":"no new user"}]}
@@ -79,15 +91,17 @@ class CoreTests(unittest.TestCase):
     def test_session_bound_receipt(self):
         with self.assertRaises(PruneError): project(snapshot("pi","other",pi_messages()),self.receipt())
 
-    def test_changed_payload_does_not_apply(self):
-        m=pi_messages(); m[2]["content"][0]["text"]+="new"
-        out,r=project(self.snap(m),self.receipt())
-        self.assertEqual(out,m); self.assertEqual(r["invalid"],1)
-
-    def test_missing_witness_does_not_apply(self):
-        m=pi_messages(); del m[4]
-        out,r=project(self.snap(m),self.receipt())
-        self.assertEqual(out,m); self.assertEqual(r["invalid"],1)
+    def test_invalid_receipt_keeps_original_messages(self):
+        changed = pi_messages()
+        changed[2]["content"][0]["text"] += "new"
+        missing_witness = pi_messages()
+        del missing_witness[4]
+        receipts = self.receipt()
+        for case, messages in (("changed source", changed), ("missing witness", missing_witness)):
+            with self.subTest(case=case):
+                out, report = project(self.snap(messages), receipts)
+                self.assertEqual(out, messages)
+                self.assertEqual(report["invalid"], 1)
 
     def test_missing_source_is_inactive(self):
         m=pi_messages(); del m[2]
@@ -124,9 +138,22 @@ class CoreTests(unittest.TestCase):
         for raw in ('{"a":1,"a":2}', '{"x":NaN}', '{"x":Infinity}'):
             with self.assertRaises(PruneError): strict_json(raw)
 
-    def test_no_candidates_no_api_call(self):
-        def broken(_): raise AssertionError("Should not be called")
-        self.assertEqual(assess(self.snap([]),[],broken)["added"],0)
+    def test_empty_or_oversized_assessments_do_not_call_evaluator(self):
+        messages = pi_messages()
+        messages[5]["content"] = "g" * MAX_TEXT
+        for index in (2, 4):
+            messages[index]["content"][0]["text"] = "r" * MAX_TEXT
+        oversized = self.snap(messages)
+        self.assertEqual(len(candidates(oversized, [])), 1)
+
+        def unexpected_call(_):
+            self.fail("The evaluator must only receive a bounded request with eligible pairs")
+
+        for case, snap in (("empty snapshot", self.snap([])), ("oversized request", oversized)):
+            with self.subTest(case=case):
+                result = assess(snap, [], unexpected_call)
+                self.assertEqual(result["considered"], 0)
+                self.assertEqual(result["receipts"], [])
 
     def test_remote_opt_in_required(self):
         with patch.dict("os.environ",{"JEV_PRUNE_ALLOW_REMOTE":"0"},clear=True):
@@ -162,9 +189,6 @@ class CoreTests(unittest.TestCase):
         r=self.receipt(); second=copy.deepcopy(r[0]); second["source"],second["witness"]=second["witness"],second["source"]
         with self.assertRaises(PruneError): project(self.snap(),r+[second])
 
-    def test_request_bound(self):
-        body,_=prepare(self.snap(),[])
-        self.assertLessEqual(len(dumps(body).encode()),MAX_REQUEST)
     def test_control_characters_in_native_ids_disqualified(self):
         m=pi_messages()
         m[1]["content"][0]["id"]="a\nunsafe"; m[2]["toolCallId"]="a\nunsafe"
