@@ -1,34 +1,49 @@
 import io
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import patch
-from jev_prune.installer import *
+from jev_prune import bus
+from jev_prune.core import PruneError
 from jev_prune.fsutil import ReceiptStore, atomic_write
+from jev_prune.installer import Transaction, Write, build_plan, main, root_paths
 
 SOURCE=Path(__file__).resolve().parents[1]
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.home=Path(self.temp.name)/"home with spaces"; self.data=self.home/".jev-prune"
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name) / "home with spaces"
+        self.data = self.home / ".jev-prune"
+        self.bus_home = Path(self.temp.name) / "bus"
+
     def run_cli(self, *argv):
-        out,err=io.StringIO(),io.StringIO()
-        with patch.dict(os.environ,{},clear=True),redirect_stdout(out),redirect_stderr(err):
-            code=main(["--home",str(self.home),*argv])
-        return code,out.getvalue(),err.getvalue()
+        out, err = io.StringIO(), io.StringIO()
+        env = {"JEV_BUS_HOME": str(self.bus_home)}
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(out), redirect_stderr(err):
+            code = main(["--home", str(self.home), *argv])
+        return code, out.getvalue(), err.getvalue()
     def plan(self,exp=False):
         roots=list(root_paths(self.home,{}).items())
         return build_plan(SOURCE,self.data,roots,exp,False,sys.executable)[:2]
-    def test_plan_writes_nothing(self):
-        code,out,_=self.run_cli("--all")
-        self.assertEqual(code,0); self.assertFalse(self.home.exists()); self.assertFalse(json.loads(out)["applied"])
-    def test_all_ten_targets(self):
-        writes,targets=self.plan()
-        self.assertEqual(set(t["harness"] for t in targets),set(TARGETS))
-        self.assertTrue(all(not t["native_prune_command"] for t in targets))
+    def test_all_target_preview_is_skill_only_and_writes_nothing(self):
+        code, out, err = self.run_cli("--all")
+        self.assertEqual(code, 0, err)
+        preview = json.loads(out)
+        self.assertFalse(preview["applied"])
+        self.assertFalse(self.home.exists())
+        self.assertFalse(self.bus_home.exists())
+        self.assertEqual(
+            {target["harness"] for target in preview["targets"]},
+            {"openclaw", "hermes", "opencode", "codex", "claude",
+             "pi", "gemini", "cursor", "copilot", "generic"},
+        )
+        self.assertFalse(any(target["native_prune_command"] for target in preview["targets"]))
     def test_env_roots(self):
         env={"CLAUDE_CONFIG_DIR":str(self.home/"profile1"),"HERMES_HOME":str(self.home/"profile2"),"XDG_CONFIG_HOME":str(self.home/"xdg")}
         roots=root_paths(self.home,env)
@@ -37,19 +52,26 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(roots["opencode"],self.home/"xdg"/"opencode")
     def test_current_codex_user_skill_root(self):
         self.assertEqual(root_paths(self.home,{"CODEX_HOME":str(self.home/"auth-only")})["codex"],self.home/".agents")
-    def test_install_idempotent(self):
-        tx=Transaction(self.data); writes,targets=self.plan(True)
-        report=tx.apply(writes,targets)
-        self.assertTrue(any(x["action"]=="create" for x in report["actions"]))
-        report=tx.apply(writes,targets)
-        self.assertTrue(all(x["action"]=="unchanged" for x in report["actions"]))
-        self.assertTrue((self.home/".claude/skills/jev-prune/SKILL.md").is_file())
-    def test_native_wrappers(self):
-        writes,targets=self.plan(True); Transaction(self.data).apply(writes,targets)
-        self.assertTrue((self.home/".pi/agent/extensions/jev-prune.ts").is_file())
-        self.assertTrue((self.home/".config/opencode/plugins/jev-prune.ts").is_file())
-        self.assertTrue((self.home/".hermes/plugins/jev-prune/__init__.py").is_file())
-        self.assertEqual(sum(t["native_prune_command"] for t in targets),3)
+    def test_native_install_is_idempotent(self):
+        writes, targets = self.plan(True)
+        tx = Transaction(self.data)
+        first = {action["path"]: action["action"] for action in tx.apply(writes, targets)["actions"]}
+        self.assertEqual(set(first.values()), {"create"})
+        self.assertTrue({Path(path).name for path in first}.isdisjoint(
+            {"settings.json", "config.toml", "config.yaml"}))
+        for relative in (
+            ".claude/skills/jev-prune/SKILL.md",
+            ".pi/agent/extensions/jev-prune.ts",
+            ".config/opencode/plugins/jev-prune.ts",
+            ".hermes/plugins/jev-prune/__init__.py",
+        ):
+            self.assertTrue((self.home / relative).is_file(), relative)
+        self.assertEqual(
+            {target["harness"] for target in targets if target["native_prune_command"]},
+            {"pi", "opencode", "hermes"},
+        )
+        repeated = {action["path"]: action["action"] for action in tx.apply(writes, targets)["actions"]}
+        self.assertEqual(repeated, dict.fromkeys(first, "unchanged"))
     def test_foreign_file_not_replaced(self):
         dest=self.home/".claude/skills/jev-prune/SKILL.md"; atomic_write(dest,b"mine")
         writes,targets=self.plan()
@@ -92,17 +114,14 @@ class InstallTests(unittest.TestCase):
         receipt,ver=store.load("s"); self.assertEqual(receipt,[]); self.assertIsNone(ver)
         store.save("s",[],ver)
         with self.assertRaises(PruneError): store.save("s",[],None)
-    def test_no_vendor_configuration_written(self):
-        writes,targets=self.plan(True)
-        names={w.path.name for w in writes}
-        self.assertNotIn("settings.json",names); self.assertNotIn("config.toml",names); self.assertNotIn("config.yaml",names)
     def test_doctor_does_not_claim_live_verification(self):
         code,out,_=self.run_cli("--doctor")
         self.assertEqual(code,0); self.assertFalse(json.loads(out)["live_runtime_verified"])
         self.assertFalse(self.home.exists())
     def test_native_install_cannot_silently_downgrade_report(self):
-        code,_,err=self.run_cli("--target","pi","--apply","--experimental-adapters")
-        self.assertEqual(code,0,err)
+        code, _, err = self.run_cli("--target", "pi", "--apply", "--experimental-adapters")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(bus.carrier_of("pi", home=self.bus_home), "jev-prune-kit")
         code,_,err=self.run_cli("--target","pi","--apply")
         self.assertEqual(code,1)
         self.assertIn("Existing native adapter",err)
